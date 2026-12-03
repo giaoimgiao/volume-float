@@ -21,18 +21,31 @@ import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+
 /**
- * 刘海式音量条：挂在屏幕顶部正中、状态栏下沿。
+ * 刘海式音量条：屏幕顶部正中、状态栏下沿。
  *
- * 收起态：一条很小的浅色细横条（像个刘海/挖孔的把手），几乎不可见。
- * 展开态：向下滑出胶囊，「－」「＋」横排，点一下就注入一次真实音量键。
+ * 收起态：一条小横条把手，几乎不可见。
+ * 展开态：横排「－」「＋」胶囊；点一下注入一次真实音量键，
+ *         系统原生音量面板与音频流全由系统自己处理。
  *
- * 为什么放在状态栏下沿而不是压进状态栏：
- * 状态栏属于系统窗口，层级高于应用悬浮窗，压在里面的部分点不到，
- * 所以把手贴在它下沿——视觉上仍紧贴顶部，但完全可点。
+ * ===== 长按为什么不跑飞（关键设计）=====
+ * `input keyevent` 每条都要 fork app_process，耗时 100~250ms。
+ * 若按固定间隔猛写 su stdin，命令会在 shell 里排队，松手后继续补执行
+ * —— 这就是"松手了音量还在涨"的根因。三处保障：
  *
- * 3 秒无操作自动收回收起条。
- * 零日志、零轮询、零线程池；除了写 su 管道，全部在主线程一次完成。
+ * 1) 在途只有一条：KeyInjector.send 写完指令必须读到 shell 回的完成标记才返回，
+ *    因此注入速率天然被限制在 ~4-8 次/秒，绝不会堆积。
+ * 2) 代际隔离：每次按下 new 一个 Press 对象，注入任务只认自己那个 Press。
+ *    手指抬起（或换手指再按）立刻把旧 Press.alive 置 false，
+ *    旧任务下一轮检查就退出，不会被新的按下"复活"。
+ * 3) 多重刹车：UP / CANCEL / OUTSIDE / 手指滑出 DROP_RADIUS /
+ *    单次按住超过 MAX_HOLD_MS / 累计次数达到 MAX_STEPS，任一命中立即停。
+ *
+ * 零日志、零轮询。
  */
 public class FloatingService extends Service {
 
@@ -42,21 +55,41 @@ public class FloatingService extends Service {
     private static final int NOTIF_ID = 1001;
 
     private static final long IDLE_COLLAPSE_MS = 3000L;
-    private static final int LONG_PRESS_DELAY = 350;
-    private static final int REPEAT_RATE = 90;
-    private static final int SLOP = 12;
+    private static final int LONG_PRESS_DELAY = 350;   // 按住超过这么久才算长按
+    private static final int REPEAT_GAP = 30;          // 相邻两次注入的最小间隔
+    private static final int DROP_RADIUS_DP = 70;      // 手指跑出这么远就放弃
+    private static final long MAX_HOLD_MS = 6000L;     // 单次按住硬上限
+    private static final int MAX_STEPS = 24;           // 单次按住最多注入次数
 
     private WindowManager wm;
     private WindowManager.LayoutParams lp;
-    private LinearLayout panel;     // 展开态胶囊
-    private View bar;               // 收起态细条
-    private LinearLayout barHolder; // 细条的可点容器
+    private LinearLayout panel;
+    private View bar;
+    private LinearLayout barHolder;
     private LinearLayout root;
     private final Handler h = new Handler(Looper.getMainLooper());
+
+    /** 注入专用单线程：所有 keyevent 串行执行，天然不并发 */
+    private final ExecutorService injector = Executors.newSingleThreadExecutor();
 
     private boolean collapsed;
     private float density;
     private int statusBarH;
+
+    /** 当前生效的按下状态；换按下就换对象 */
+    private volatile Press current;
+
+    /** 一次「按下」的生命周期。alive=false 后其注入任务立即收手，不可复活。 */
+    private static final class Press {
+        final int keyCode;
+        final long begin = System.currentTimeMillis();
+        final AtomicInteger steps = new AtomicInteger(0);
+        volatile boolean alive = true;
+
+        Press(int keyCode) {
+            this.keyCode = keyCode;
+        }
+    }
 
     private final Runnable autoCollapse = new Runnable() {
         @Override
@@ -86,7 +119,6 @@ public class FloatingService extends Service {
         return START_STICKY;
     }
 
-    /** 状态栏高度（资源里通常有，没有就退回 24dp 估算） */
     private int statusBarHeight() {
         int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
         if (id > 0) {
@@ -106,7 +138,6 @@ public class FloatingService extends Service {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER_HORIZONTAL);
 
-        // === 展开态：横排胶囊 ===
         panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.HORIZONTAL);
         panel.setGravity(Gravity.CENTER);
@@ -132,7 +163,6 @@ public class FloatingService extends Service {
         bindKey(minus, KeyInjector.VOLUME_DOWN);
         bindKey(plus, KeyInjector.VOLUME_UP);
 
-        // === 收起态：小把手（比头发丝略粗，保证摸得到） ===
         bar = new View(this);
         GradientDrawable line = new GradientDrawable();
         line.setShape(GradientDrawable.RECTANGLE);
@@ -140,7 +170,6 @@ public class FloatingService extends Service {
         line.setColor(0x4DFFFFFF);
         bar.setBackground(line);
 
-        // 2dp 的可视细条，外面用透明 padding 撑出足够手指点到的区域
         barHolder = new LinearLayout(this);
         barHolder.setGravity(Gravity.CENTER_HORIZONTAL);
         barHolder.setPadding(0, dp(8), 0, dp(12));
@@ -163,7 +192,7 @@ public class FloatingService extends Service {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        lp.y = statusBarH;      // 紧贴状态栏下沿
+        lp.y = statusBarH;
 
         try {
             wm.addView(root, lp);
@@ -213,57 +242,94 @@ public class FloatingService extends Service {
         h.postDelayed(autoCollapse, IDLE_COLLAPSE_MS);
     }
 
-    // ---------------- 按键 ----------------
+    // ---------------- 触摸 → 注入 ----------------
 
     private void bindKey(final TextView key, final int keyCode) {
         key.setOnTouchListener(new View.OnTouchListener() {
-            private float downX;
-            private boolean repeatFired;
-            private boolean cancelled;
-
-            private final Runnable repeater = new Runnable() {
-                @Override
-                public void run() {
-                    repeatFired = true;
-                    KeyInjector.send(keyCode);
-                    h.postDelayed(this, REPEAT_RATE);
-                }
-            };
+            private float downX, downY;
+            private Press press;
 
             @Override
             public boolean onTouch(View v, MotionEvent e) {
                 switch (e.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        repeatFired = false;
-                        cancelled = false;
+                    case MotionEvent.ACTION_DOWN: {
                         downX = e.getRawX();
+                        downY = e.getRawY();
                         key.setAlpha(0.5f);
                         h.removeCallbacks(autoCollapse);      // 操作中不收起
-                        h.postDelayed(repeater, LONG_PRESS_DELAY);
+                        press = new Press(keyCode);
+                        current = press;                     // 立刻成为唯一有效按下
+                        dispatch(press);
                         return true;
+                    }
 
                     case MotionEvent.ACTION_MOVE:
-                        // 顶部不做拖动，横向滑开就取消连发
-                        if (Math.abs(e.getRawX() - downX) > SLOP) {
-                            cancelled = true;
-                            h.removeCallbacks(repeater);
-                            key.setAlpha(1f);
+                        if (press != null && press.alive
+                                && (Math.abs(e.getRawX() - downX) > dp(DROP_RADIUS_DP)
+                                || Math.abs(e.getRawY() - downY) > dp(DROP_RADIUS_DP))) {
+                            kill(press);                     // 手指跑远了：放弃
                         }
                         return true;
 
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
+                    case MotionEvent.ACTION_OUTSIDE:
                         key.setAlpha(1f);
-                        h.removeCallbacks(repeater);
-                        if (!cancelled && !repeatFired) {
-                            KeyInjector.send(keyCode);        // 单击 = 一次按键
+                        if (press != null) {
+                            kill(press);        // 抬起/取消：立即刹车，不再注入下一条
+                            press = null;
                         }
-                        scheduleCollapse();                   // 松手后重新计时
+                        scheduleCollapse();
                         return true;
                 }
                 return false;
             }
         });
+    }
+
+    /** 作废一次按下：任何注入任务看到 alive=false 都会在下一条之前退出 */
+    private void kill(Press p) {
+        p.alive = false;
+    }
+
+    /** 交给注入线程：按下立刻注入一次（短按零延迟），仍按住才进入连发 */
+    private void dispatch(final Press press) {
+        injector.execute(new Runnable() {
+            @Override
+            public void run() {
+                // 第一条不等长按窗口，按下即响应
+                if (!press.alive) return;
+                press.steps.incrementAndGet();
+                KeyInjector.send(press.keyCode);
+
+                // 还按着 → 等过判定窗口后开始连发
+                if (!waitAlive(press, LONG_PRESS_DELAY)) return;
+
+                while (press.alive) {
+                    if (System.currentTimeMillis() - press.begin > MAX_HOLD_MS) return;
+                    if (press.steps.incrementAndGet() > MAX_STEPS) return;
+
+                    KeyInjector.send(press.keyCode);   // 串行 + 等完成标记
+
+                    if (!waitAlive(press, REPEAT_GAP)) return;
+                }
+            }
+        });
+    }
+
+    /** 分段睡眠，期间一发现按下被作废就立刻返回 false */
+    private boolean waitAlive(Press press, long ms) {
+        long end = System.currentTimeMillis() + ms;
+        while (System.currentTimeMillis() < end) {
+            if (!press.alive) return false;
+            try {
+                Thread.sleep(8);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return press.alive;
     }
 
     private int dp(float v) {
@@ -296,7 +362,11 @@ public class FloatingService extends Service {
     @Override
     public void onDestroy() {
         ALIVE = false;
+        Press p = current;
+        if (p != null) p.alive = false;      // 服务死掉也要停注入
+        current = null;
         h.removeCallbacksAndMessages(null);
+        injector.shutdownNow();
         try {
             if (root != null) wm.removeView(root);
         } catch (Throwable ignored) {

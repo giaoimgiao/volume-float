@@ -14,8 +14,6 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.VibrationEffect;
-import android.os.Vibrator;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -24,36 +22,59 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /**
- * 悬浮条：一个胶囊里上下两格，「＋」「－」。
- * 每格被点一下 = 注入一次真实音量键；按住 = 连发；按住上下拖动 = 移动悬浮条。
- * 音量条 UI 完全交给系统（触发的是实体音量键，系统自己会弹原生面板）。
+ * 刘海式音量条：挂在屏幕顶部正中、状态栏下沿。
+ *
+ * 收起态：一条很小的浅色细横条（像个刘海/挖孔的把手），几乎不可见。
+ * 展开态：向下滑出胶囊，「－」「＋」横排，点一下就注入一次真实音量键。
+ *
+ * 为什么放在状态栏下沿而不是压进状态栏：
+ * 状态栏属于系统窗口，层级高于应用悬浮窗，压在里面的部分点不到，
+ * 所以把手贴在它下沿——视觉上仍紧贴顶部，但完全可点。
+ *
+ * 3 秒无操作自动收回收起条。
+ * 零日志、零轮询、零线程池；除了写 su 管道，全部在主线程一次完成。
  */
 public class FloatingService extends Service {
 
-    /** 入口页读的运行状态 */
     static volatile boolean ALIVE = false;
 
     private static final String CH_ID = "vf";
     private static final int NOTIF_ID = 1001;
 
-    private static final int LONG_PRESS_DELAY = 350;  // 按住多久开始连发
-    private static final int REPEAT_RATE = 90;        // 连发间隔
-    private static final int SLOP = 14;               // 超过这个位移算拖动
+    private static final long IDLE_COLLAPSE_MS = 3000L;
+    private static final int LONG_PRESS_DELAY = 350;
+    private static final int REPEAT_RATE = 90;
+    private static final int SLOP = 12;
 
     private WindowManager wm;
-    private LinearLayout pill;
     private WindowManager.LayoutParams lp;
+    private LinearLayout panel;     // 展开态胶囊
+    private View bar;               // 收起态细条
+    private LinearLayout barHolder; // 细条的可点容器
+    private LinearLayout root;
     private final Handler h = new Handler(Looper.getMainLooper());
-    private Vibrator vib;
+
+    private boolean collapsed;
+    private float density;
+    private int statusBarH;
+
+    private final Runnable autoCollapse = new Runnable() {
+        @Override
+        public void run() {
+            if (!collapsed) setCollapsed(true);
+        }
+    };
 
     @Override
     public void onCreate() {
         super.onCreate();
         startForeground(NOTIF_ID, buildNotification());
-        vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
         wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-        buildPill();
+        density = getResources().getDisplayMetrics().density;
+        statusBarH = statusBarHeight();
+        build();
         ALIVE = true;
+        h.postDelayed(autoCollapse, IDLE_COLLAPSE_MS);
     }
 
     @Override
@@ -65,31 +86,75 @@ public class FloatingService extends Service {
         return START_STICKY;
     }
 
-    // ---------------- 悬浮条 ----------------
+    /** 状态栏高度（资源里通常有，没有就退回 24dp 估算） */
+    private int statusBarHeight() {
+        int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+        if (id > 0) {
+            int px = getResources().getDimensionPixelSize(id);
+            if (px > 0) return px;
+        }
+        return dp(24);
+    }
 
-    private void buildPill() {
-        float d = getResources().getDisplayMetrics().density;
-        int inner = (int) (44 * d);
-        int pad = (int) (3 * d);
+    // ---------------- 视图 ----------------
 
-        pill = new LinearLayout(this);
-        pill.setOrientation(LinearLayout.VERTICAL);
-        pill.setPadding(pad, pad, pad, pad);
+    private void build() {
+        int key = dp(44);
+        int pad = dp(4);
 
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.RECTANGLE);
-        bg.setCornerRadius(25 * d);
-        bg.setColor(0xCC1F2430);
-        bg.setStroke(Math.max(1, (int) d), 0x40FFFFFF);
-        pill.setBackground(bg);
+        root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER_HORIZONTAL);
 
-        TextView up = makeKey("＋", d, inner);
-        TextView down = makeKey("－", d, inner);
-        pill.addView(up);
-        pill.addView(down);
+        // === 展开态：横排胶囊 ===
+        panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.HORIZONTAL);
+        panel.setGravity(Gravity.CENTER);
+        panel.setPadding(pad, pad, pad, pad);
 
-        bindKey(up, KeyInjector.VOLUME_UP);
-        bindKey(down, KeyInjector.VOLUME_DOWN);
+        GradientDrawable pillBg = new GradientDrawable();
+        pillBg.setShape(GradientDrawable.RECTANGLE);
+        pillBg.setCornerRadius(dp(25));
+        pillBg.setColor(0xE61F2430);
+        pillBg.setStroke(Math.max(1, dp(1)), 0x40FFFFFF);
+        panel.setBackground(pillBg);
+
+        TextView minus = makeKey("－", key);
+        TextView plus = makeKey("＋", key);
+        LinearLayout.LayoutParams kp = new LinearLayout.LayoutParams(key, key);
+        kp.leftMargin = dp(2);
+        kp.rightMargin = dp(2);
+        minus.setLayoutParams(kp);
+        plus.setLayoutParams(kp);
+        panel.addView(minus);
+        panel.addView(plus);
+
+        bindKey(minus, KeyInjector.VOLUME_DOWN);
+        bindKey(plus, KeyInjector.VOLUME_UP);
+
+        // === 收起态：小把手（比头发丝略粗，保证摸得到） ===
+        bar = new View(this);
+        GradientDrawable line = new GradientDrawable();
+        line.setShape(GradientDrawable.RECTANGLE);
+        line.setCornerRadius(dp(3));
+        line.setColor(0x4DFFFFFF);
+        bar.setBackground(line);
+
+        // 2dp 的可视细条，外面用透明 padding 撑出足够手指点到的区域
+        barHolder = new LinearLayout(this);
+        barHolder.setGravity(Gravity.CENTER_HORIZONTAL);
+        barHolder.setPadding(0, dp(8), 0, dp(12));
+        barHolder.addView(bar, new LinearLayout.LayoutParams(dp(44), Math.max(2, dp(2f))));
+        barHolder.setVisibility(View.GONE);
+        barHolder.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                setCollapsed(false);
+            }
+        });
+
+        root.addView(panel);
+        root.addView(barHolder);
 
         lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -97,59 +162,71 @@ public class FloatingService extends Service {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT);
-        lp.gravity = Gravity.TOP | Gravity.START;
-        int sw = getResources().getDisplayMetrics().widthPixels;
-        int sh = getResources().getDisplayMetrics().heightPixels;
-        lp.x = sw - (int) (66 * d);
-        lp.y = sh / 3;
+        lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        lp.y = statusBarH;      // 紧贴状态栏下沿
 
         try {
-            wm.addView(pill, lp);
-            // 首帧后按真实尺寸重新吸附一次
-            pill.post(new Runnable() {
-                @Override
-                public void run() {
-                    snapToEdge();
-                }
-            });
+            wm.addView(root, lp);
         } catch (Throwable t) {
             stopSelf();
         }
     }
 
-    private TextView makeKey(String label, float d, int size) {
+    private TextView makeKey(String label, int size) {
         TextView tv = new TextView(this);
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(size, size);
-        tv.setLayoutParams(p);
+        tv.setLayoutParams(new LinearLayout.LayoutParams(size, size));
         tv.setText(label);
         tv.setTextColor(Color.WHITE);
-        tv.setTextSize(19);
+        tv.setTextSize(20);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setGravity(Gravity.CENTER);
         GradientDrawable seg = new GradientDrawable();
         seg.setShape(GradientDrawable.RECTANGLE);
-        seg.setCornerRadius(22 * d);
-        seg.setColor(0x14FFFFFF);
+        seg.setCornerRadius(dp(22));
+        seg.setColor(0x1AFFFFFF);
         tv.setBackground(seg);
         return tv;
     }
 
-    /** 每格的触摸：点=一次按键，长按=连发，拖动=移动悬浮条 */
+    // ---------------- 收起 / 展开 ----------------
+
+    private void setCollapsed(boolean toCollapsed) {
+        if (collapsed == toCollapsed) return;
+        collapsed = toCollapsed;
+        if (toCollapsed) {
+            panel.setVisibility(View.GONE);
+            barHolder.setVisibility(View.VISIBLE);
+            h.removeCallbacks(autoCollapse);
+        } else {
+            barHolder.setVisibility(View.GONE);
+            panel.setVisibility(View.VISIBLE);
+            scheduleCollapse();
+        }
+        try {
+            wm.updateViewLayout(root, lp);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void scheduleCollapse() {
+        h.removeCallbacks(autoCollapse);
+        h.postDelayed(autoCollapse, IDLE_COLLAPSE_MS);
+    }
+
+    // ---------------- 按键 ----------------
+
     private void bindKey(final TextView key, final int keyCode) {
         key.setOnTouchListener(new View.OnTouchListener() {
-            private float downRawX, downRawY;
-            private int winX, winY;
-            private boolean dragging;
+            private float downX;
             private boolean repeatFired;
+            private boolean cancelled;
 
             private final Runnable repeater = new Runnable() {
                 @Override
                 public void run() {
-                    if (!dragging) {
-                        repeatFired = true;
-                        fire(keyCode);
-                        h.postDelayed(this, REPEAT_RATE);
-                    }
+                    repeatFired = true;
+                    KeyInjector.send(keyCode);
+                    h.postDelayed(this, REPEAT_RATE);
                 }
             };
 
@@ -157,84 +234,40 @@ public class FloatingService extends Service {
             public boolean onTouch(View v, MotionEvent e) {
                 switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
-                        dragging = false;
                         repeatFired = false;
-                        downRawX = e.getRawX();
-                        downRawY = e.getRawY();
-                        winX = lp.x;
-                        winY = lp.y;
+                        cancelled = false;
+                        downX = e.getRawX();
                         key.setAlpha(0.5f);
+                        h.removeCallbacks(autoCollapse);      // 操作中不收起
                         h.postDelayed(repeater, LONG_PRESS_DELAY);
                         return true;
 
-                    case MotionEvent.ACTION_MOVE: {
-                        float dx = e.getRawX() - downRawX;
-                        float dy = e.getRawY() - downRawY;
-                        if (!dragging && (Math.abs(dx) > SLOP || Math.abs(dy) > SLOP)) {
-                            dragging = true;
-                            repeatFired = false;
+                    case MotionEvent.ACTION_MOVE:
+                        // 顶部不做拖动，横向滑开就取消连发
+                        if (Math.abs(e.getRawX() - downX) > SLOP) {
+                            cancelled = true;
                             h.removeCallbacks(repeater);
                             key.setAlpha(1f);
                         }
-                        if (dragging) {
-                            lp.x = winX + (int) dx;
-                            lp.y = winY + (int) dy;
-                            safeUpdate();
-                        }
                         return true;
-                    }
 
                     case MotionEvent.ACTION_UP:
-                    case MotionEvent.ACTION_CANCEL: {
+                    case MotionEvent.ACTION_CANCEL:
                         key.setAlpha(1f);
                         h.removeCallbacks(repeater);
-                        if (dragging) {
-                            snapToEdge();
-                        } else if (!repeatFired) {
-                            fire(keyCode);   // 普通点按：一次按键
+                        if (!cancelled && !repeatFired) {
+                            KeyInjector.send(keyCode);        // 单击 = 一次按键
                         }
+                        scheduleCollapse();                   // 松手后重新计时
                         return true;
-                    }
                 }
                 return false;
             }
         });
     }
 
-    private void fire(int keyCode) {
-        KeyInjector.send(keyCode);
-        buzz();
-    }
-
-    private void buzz() {
-        try {
-            if (vib != null && vib.hasVibrator()) {
-                vib.vibrate(VibrationEffect.createOneShot(6, 30));
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private void snapToEdge() {
-        if (pill == null) return;
-        int sw = getResources().getDisplayMetrics().widthPixels;
-        int sh = getResources().getDisplayMetrics().heightPixels;
-        int w = pill.getWidth();
-        int hgt = pill.getHeight();
-        if (w <= 0 || hgt <= 0) return;
-        float d = getResources().getDisplayMetrics().density;
-        int margin = (int) (4 * d);
-        lp.x = (lp.x + w / 2) < sw / 2 ? margin : sw - w - margin;
-        if (lp.y < 0) lp.y = 0;
-        if (lp.y + hgt > sh) lp.y = sh - hgt;
-        safeUpdate();
-    }
-
-    private void safeUpdate() {
-        try {
-            wm.updateViewLayout(pill, lp);
-        } catch (Throwable ignored) {
-        }
+    private int dp(float v) {
+        return Math.max(1, (int) (v * density));
     }
 
     // ---------------- 通知 ----------------
@@ -242,7 +275,7 @@ public class FloatingService extends Service {
     private Notification buildNotification() {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) {
-            NotificationChannel ch = new NotificationChannel(CH_ID, "悬浮条运行中",
+            NotificationChannel ch = new NotificationChannel(CH_ID, "悬浮条",
                     NotificationManager.IMPORTANCE_MIN);
             ch.setShowBadge(false);
             nm.createNotificationChannel(ch);
@@ -253,7 +286,7 @@ public class FloatingService extends Service {
 
         return new Notification.Builder(this, CH_ID)
                 .setContentTitle("音量悬浮条")
-                .setContentText("点 ＋ / － 等于按实体音量键")
+                .setContentText("顶部小横条，点一下展开")
                 .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
                 .setContentIntent(pi)
                 .setOngoing(true)
@@ -265,7 +298,7 @@ public class FloatingService extends Service {
         ALIVE = false;
         h.removeCallbacksAndMessages(null);
         try {
-            if (pill != null) wm.removeView(pill);
+            if (root != null) wm.removeView(root);
         } catch (Throwable ignored) {
         }
         super.onDestroy();

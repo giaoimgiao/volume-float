@@ -1,19 +1,16 @@
 package com.giaoimgiao.volumefloat;
 
 import java.io.OutputStream;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 /**
- * 用 root 权限注入真实音量键。
+ * root 注入真实音量键。
  *
- * 注入的是 KEYCODE_VOLUME_UP(24) / KEYCODE_VOLUME_DOWN(25)，
- * 走 InputDispatcher → PhoneWindowManager → AudioService，
- * 与按实体音量键 100% 同链路，所以系统原生音量条、当前音频流、
- * 静音/振动切换、长按截屏等等全部由系统自己处理，本模块不介入。
+ * KEYCODE_VOLUME_UP(24) / KEYCODE_VOLUME_DOWN(25) 走 InputDispatcher →
+ * PhoneWindowManager → AudioService，与实体音量键完全同链路，
+ * 系统原生音量条、音频流选择、静音/振动等行为全部由系统自己处理。
  *
- * 常驻一个 su shell，按键指令写到它的 stdin，
- * 避免每次点击都 fork 新进程（fork 一次约 100ms，手感会发黏）。
+ * 常驻一个 su shell，指令写进它的 stdin，避免每次点击都 fork 进程。
+ * 全静态、零日志、无轮询。
  */
 final class KeyInjector {
 
@@ -23,69 +20,20 @@ final class KeyInjector {
     private static Process proc;
     private static OutputStream stdin;
 
-    /** 单线程串行发送，保证连按顺序不乱，也不阻塞主线程 */
-    private static final ExecutorService IO = Executors.newSingleThreadExecutor();
-
-    private static Boolean rootCache;
-
     private KeyInjector() {
     }
 
-    /** 缓存读；null 表示还在后台检测中（UI 显示“检测中…”），绝不阻塞主线程 */
-    static Boolean cachedRoot() {
-        if (rootCache == null) {
-            synchronized (KeyInjector.class) {
-                if (!PROBING) {
-                    PROBING = true;
-                    IO.execute(new Runnable() {
-                        @Override
-                        public void run() {
-                            hasRoot();
-                        }
-                    });
-                }
-            }
-        }
-        return rootCache;
-    }
-
-    private static boolean PROBING = false;
-
-    /** 只真正 fork 一次，之后读缓存 */
-    static boolean hasRoot() {
-        if (rootCache != null) return rootCache;
-        Process p = null;
-        try {
-            p = new ProcessBuilder("su", "-c", "id").redirectErrorStream(true).start();
-            byte[] buf = new byte[160];
-            int n = p.getInputStream().read(buf);
-            String out = n > 0 ? new String(buf, 0, n) : "";
-            p.waitFor();
-            rootCache = out.contains("uid=0");
-        } catch (Throwable t) {
-            rootCache = Boolean.FALSE;
-        } finally {
-            if (p != null) try { p.destroy(); } catch (Throwable ignored) { }
-        }
-        return rootCache;
-    }
-
-    static void send(final int keyCode) {
-        IO.execute(new Runnable() {
-            @Override
-            public void run() {
-                rawSend(keyCode);
-            }
-        });
-    }
-
-    private static synchronized void rawSend(int keyCode) {
+    /**
+     * 发送一次按键。调用方已在工作线程，这里只做写管道（微秒级）。
+     * 失败时重建一次 shell 重试，不会抛异常给调用方。
+     */
+    static synchronized void send(int keyCode) {
         byte[] cmd = ("input keyevent " + keyCode + "\n").getBytes();
         for (int attempt = 0; attempt < 2; attempt++) {
             try {
                 if (proc == null || !proc.isAlive() || stdin == null) {
                     proc = new ProcessBuilder("su").redirectErrorStream(true).start();
-                    drain(proc);                       // 不读掉输出，缓冲满会阻塞
+                    drain(proc);                 // 不读掉输出，缓冲满会阻塞
                     stdin = proc.getOutputStream();
                 }
                 stdin.write(cmd);
@@ -97,12 +45,13 @@ final class KeyInjector {
         }
     }
 
+    /** su 的输出必须有人消费，否则管道缓冲写满后 input 会被阻塞 */
     private static void drain(final Process p) {
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    byte[] b = new byte[256];
+                    byte[] b = new byte[128];
                     while (p.getInputStream().read(b) != -1) { /* discard */ }
                 } catch (Throwable ignored) {
                 }

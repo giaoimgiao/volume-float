@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">音量悬浮球</string>
+    <string name="notif_channel">悬浮球运行中</string>
+    <string name="notif_title">音量悬浮球</string>
+    <string name="notif_text">点球→音量 +/－，长按→静音</string>
+</resources>

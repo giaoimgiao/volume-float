@@ -1,0 +1,52 @@
+name: Build APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.2'
+
+      - name: Build APK
+        run: gradle assembleDebug assembleRelease --no-daemon
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: volume-float-apk
+          path: app/build/outputs/apk/*/*.apk
+
+      - name: Create GitHub Release (tag only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=${GITHUB_REF#refs/tags/v}
+          cp app/build/outputs/apk/debug/*.apk "VolumeFloat-v${VERSION}-debug.apk"
+          gh release create "v${VERSION}" "VolumeFloat-v${VERSION}-debug.apk" \
+            --title "VolumeFloat v${VERSION}" \
+            --notes "音量悬浮球 v${VERSION}
+          - 悬浮条 ＋/－ 注入真实 KEYCODE_VOLUME_UP / VOLUME_DOWN
+          - 与实体音量键完全等价，系统原生音量条自己弹出
+          - 长按连发、拖动吸附边缘
+          - 需要 root + 悬浮窗权限"
